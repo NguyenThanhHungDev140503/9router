@@ -45,6 +45,7 @@ const nowFails = (r.testResults || []).flatMap(f =>
     })
 );
 
+// Regression = fails now BUT is not in the known-fails baseline
 const regressions = nowFails.filter(f => !knownFails.has(f));
 
 if (regressions.length) {

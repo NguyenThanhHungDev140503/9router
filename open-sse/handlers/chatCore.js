@@ -14,6 +14,7 @@ import { runToolLoop } from "../mcp/toolLoop.js";
 import { isMcpToolName } from "../mcp/toolPartition.js";
 import { detectFormat, getTargetFormat, resolveTransport } from "../services/provider.js";
 import { translateRequest } from "../translator/index.js";
+import { AntigravityInlineDataError } from "../translator/errors.js";
 import { applyThinking, extractThinking, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
 import { FORMATS } from "../translator/formats.js";
 import { normalizeClaudePassthrough, anchorClaudeCache } from "../translator/formats/claude.js";
@@ -23,6 +24,7 @@ import { createRequestLogger } from "../utils/requestLogger.js";
 import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 import { PROVIDERS } from "../config/providers.js";
 import { createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
+import { upstreamResponseHeaders } from "../utils/upstreamHeaders.js";
 import { HTTP_STATUS, TOKEN_SAVER_HEADER } from "../config/runtimeConfig.js";
 import { handleBypassRequest } from "../utils/bypassHandler.js";
 import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
@@ -34,15 +36,18 @@ import { handleNonStreamingResponse } from "./chatCore/nonStreamingHandler.js";
 import { handleStreamingResponse, buildOnStreamComplete } from "./chatCore/streamingHandler.js";
 import { detectClientTool, isNativePassthrough } from "../utils/clientDetector.js";
 import { dedupeTools } from "../utils/toolDeduper.js";
+import { takeRenamedToolNames } from "../utils/opencodeFingerprint.js";
 import { injectCaveman } from "../rtk/caveman.js";
 import { injectPonytail } from "../rtk/ponytail.js";
+import { injectCustomPrompt } from "../rtk/customPrompt.js";
+import { applyReaAllow } from "../translator/concerns/systemPrompt.js";
 import { compressMessages, formatRtkLog } from "../rtk/index.js";
 import { compressWithHeadroom, formatHeadroomLog, formatHeadroomSizeLog, isHeadroomPhantomSavings } from "../rtk/headroom.js";
 import { compressWithPxpipe } from "../rtk/pxpipe.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { stripUnsupportedModalities } from "../translator/concerns/modality.js";
 import { prefetchRemoteImages } from "../translator/concerns/prefetch.js";
-import { defaultClaudeToolType } from "../translator/concerns/toolCall.js";
+import { defaultClaudeToolType, shouldDefaultClaudeToolType } from "../translator/concerns/toolCall.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
 import { UnsupportedHostedToolError } from "../translator/concerns/toolErrors.js";
 import { applyInboundInjection } from "../mcp/inboundInjectionPipeline.js";
@@ -74,7 +79,7 @@ export function stripContinuityFields(body) {
   return body;
 }
 
-export async function handleChatCore({ processManager, body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, userId, isAdmin, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking }) {
+export async function handleChatCore({ processManager, body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, userId, isAdmin, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, reaAllowEnabled, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   // Stable per-session color so all lines of one CLI conversation share a tag
@@ -115,11 +120,24 @@ export async function handleChatCore({ processManager, body, modelInfo, credenti
   // sourceFormat-matched transport if that format is declared (opencode-go models
   // differ — kimi/glm only do /chat/completions). Undeclared models keep the
   // upstream default (use the transport), preserving behavior for glm/deepseek/...
-  const useTransport = (!modelSupportedFormats || modelSupportedFormats.includes(sourceFormat)) ? runtimeTransport : null;
+  // When the client's wire format is NOT among the model's supportedFormats, fall
+  // back to the transport for the model's declared targetFormat so the URL always
+  // matches the translated body. Without this, a Responses-only model (e.g. Muse
+  // Spark: supportedFormats ["openai-responses"]) requested by an OpenAI client is
+  // translated to the Responses body (`input`) yet POSTed to the default Chat
+  // Completions URL, and upstream rejects it: "unknown parameter `input`".
+  const modelTargetTransport = modelTargetFormat ? resolveTransport(provider, modelTargetFormat) : null;
+  const useTransport = (!modelSupportedFormats || modelSupportedFormats.includes(sourceFormat))
+    ? runtimeTransport
+    : modelTargetTransport;
+  // A source-format-matched endpoint keeps the request lossless. Prefer it
+  // over a model-level targetFormat, which is only the fallback for clients
+  // whose wire format has no supported transport (for example MiniMax-M3:
+  // OpenAI clients should stay on /chat/completions; other clients can fall
+  // back to its declared Claude target).
   const targetFormat = useTransport?.format || modelTargetFormat || getTargetFormat(provider, credentials);
   if (useTransport && credentials) credentials.runtimeTransport = useTransport;
   const stripList = getModelStrip(alias, model);
-  const upstreamModel = getModelUpstreamId(alias, model);
 
   // Inject provider-level thinking config override (only if client hasn't set)
   // on/off → extended type (body.thinking), none/low/medium/high → effort type (body.reasoning_effort)
@@ -134,6 +152,21 @@ export async function handleChatCore({ processManager, body, modelInfo, credenti
       body = { ...body, reasoning_effort: mode };
     }
   }
+
+  const upstreamModel = getModelUpstreamId(alias, model, body);
+
+  // Per-request opt-out: client can bypass all token savers via header
+  const tokenSaverEnabled = clientRawRequest?.headers?.[TOKEN_SAVER_HEADER]?.toLowerCase() !== "off";
+
+  // Cursor's translator rewrites tool_result into user text, so RTK must run on
+  // the source body before translation. Every other pair translates the tool
+  // shapes 1:1 — keep the post-translate pass there so those providers are
+  // untouched (and a retry never re-compresses an already-compressed body).
+  const preTranslateRtk = provider === "cursor"
+    ? compressMessages(body, tokenSaverEnabled && rtkEnabled)
+    : null;
+  const preTranslateRtkLine = formatRtkLog(preTranslateRtk);
+  if (preTranslateRtkLine) console.log(preTranslateRtkLine);
 
   const clientRequestedStreaming = body.stream === true || sourceFormat === FORMATS.ANTIGRAVITY || sourceFormat === FORMATS.GEMINI || sourceFormat === FORMATS.GEMINI_CLI;
   const providerRequiresStreaming = PROVIDERS[provider]?.forceStream === true;
@@ -186,6 +219,10 @@ export async function handleChatCore({ processManager, body, modelInfo, credenti
     connectionProxyUrl: credentials?.providerSpecificData?.connectionProxyUrl || "",
     connectionNoProxy: credentials?.providerSpecificData?.connectionNoProxy || "",
     vercelRelayUrl: credentials?.providerSpecificData?.vercelRelayUrl || "",
+    // Strict pools must never silently fall back to a direct connection —
+    // honored on the Cursor AgentService h2 path and in proxyFetch (#4333).
+    proxyPoolId: credentials?.providerSpecificData?.connectionProxyPoolId || null,
+    strictProxy: credentials?.providerSpecificData?.strictProxy === true,
   };
 
   if (proxyOptions.vercelRelayUrl) {
@@ -245,7 +282,7 @@ export async function handleChatCore({ processManager, body, modelInfo, credenti
           delete translatedBody.reasoning_effort;
         }
       }
-      if (clientTool === "claude") normalizeClaudePassthrough(translatedBody, translatedBody.model);
+      if (clientTool === "claude") normalizeClaudePassthrough(translatedBody, translatedBody.model, provider);
     } else {
       try {
         translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, turnBody, turnStream, credentials, provider, reqLogger, stripList, connectionId, clientTool);
@@ -270,8 +307,10 @@ export async function handleChatCore({ processManager, body, modelInfo, credenti
       stripContinuityFields(translatedBody);
     }
 
-    if (clientTool === "claude" && Array.isArray(translatedBody.tools)) {
-      const { tools: deduped, stripped } = dedupeTools(translatedBody.tools);
+    // Tool normalization: MCP-equivalent built-in dedup (Claude clients) + same-name
+    // dedup for DeepSeek models (upstream rejects duplicate tool names on all endpoints).
+    if (Array.isArray(translatedBody.tools)) {
+      const { tools: deduped, stripped } = dedupeTools(translatedBody.tools, { clientTool, model, messages: translatedBody.messages });
       if (stripped.length > 0) {
         translatedBody.tools = deduped;
         log?.debug?.("TOOLDEDUP", `stripped ${stripped.length}: ${stripped.slice(0, 3).join(", ")}${stripped.length > 3 ? "..." : ""}`);
@@ -279,14 +318,15 @@ export async function handleChatCore({ processManager, body, modelInfo, credenti
     }
 
     const finalFormat = passthrough ? sourceFormat : targetFormat;
-    if (finalFormat === FORMATS.CLAUDE && Array.isArray(translatedBody.tools)) {
+    // Provider-scoped via quirks (shouldDefaultClaudeToolType): only gateways that declare
+    // requireClaudeToolType get the explicit type; DeepSeek's Anthropic-compatible endpoint
+    // 400s on it (#3905).
+    if (shouldDefaultClaudeToolType(provider, finalFormat, translatedBody.tools, PROVIDERS)) {
       translatedBody.tools = defaultClaudeToolType(translatedBody.tools);
     }
-    const tokenSaverEnabled = clientRawRequest?.headers?.[TOKEN_SAVER_HEADER]?.toLowerCase() !== "off";
 
-    const rtkStats = compressMessages(translatedBody, tokenSaverEnabled && rtkEnabled);
-    const rtkLine = formatRtkLog(rtkStats);
-    if (rtkLine) console.log(rtkLine);
+    // RTK: skipped when already done pre-translate (cursor).
+    const rtkStats = preTranslateRtk || compressMessages(translatedBody, tokenSaverEnabled && rtkEnabled);
 
     const headroomDiagnostics = {};
     const headroomStats = await compressWithHeadroom(translatedBody, {
@@ -303,13 +343,20 @@ export async function handleChatCore({ processManager, body, modelInfo, credenti
     if (headroomLine) {
       log?.info?.("HEADROOM", `${headroomLine}${headroomSizeLine ? ` | ${headroomSizeLine}` : ""}`);
       if (isHeadroomPhantomSavings(headroomStats, headroomDiagnostics)) {
-        log?.warn?.("HEADROOM", `reported token delta, but outbound JSON shrank <5%; provider may bill near-original payload | ${formatHeadroomSizeLog(headroomDiagnostics)}`);
+        log?.warn?.("HEADROOM", `reported token delta, but messages and outbound JSON shrank <5% | ${formatHeadroomSizeLog(headroomDiagnostics)}`);
       }
     } else if (tokenSaverEnabled && headroomEnabled) {
       log?.warn?.("HEADROOM", `skipped: ${headroomDiagnostics.reason || "compression unavailable"}${headroomDiagnostics.endpoint ? ` (${headroomDiagnostics.endpoint})` : ""}`);
     }
 
     const xf = [];
+    if (rtkStats?.hits?.length) xf.push(`RTK:${rtkStats.hits.length}`);
+
+    // REA allow: strip built-in security-policy paragraphs, then inject REA guidance for every client.
+    if (reaAllowEnabled && applyReaAllow(translatedBody, finalFormat)) {
+      xf.push("REAALLOW");
+    }
+
     if (tokenSaverEnabled && cavemanEnabled && cavemanLevel) {
       injectCaveman(translatedBody, finalFormat, cavemanLevel);
       xf.push(`CAVEMAN:${cavemanLevel}`);
@@ -318,6 +365,11 @@ export async function handleChatCore({ processManager, body, modelInfo, credenti
     if (tokenSaverEnabled && ponytailEnabled && ponytailLevel) {
       injectPonytail(translatedBody, finalFormat, ponytailLevel);
       xf.push(`PONYTAIL:${ponytailLevel}`);
+    }
+
+    // Custom prompt: user-authored instruction, independent of the savers above
+    if (customPromptEnabled && injectCustomPrompt(translatedBody, finalFormat, customPrompt)) {
+      xf.push(`CUSTOMPROMPT:${customPrompt.trim().length}c`);
     }
 
     let pxpipeSummary = null;
@@ -339,13 +391,20 @@ export async function handleChatCore({ processManager, body, modelInfo, credenti
       model,
       body: translatedBody,
       stream: turnStream,
+      clientRequestedStreaming,
       credentials,
       providerSessionId: sessionSeed,
       clientTool,
       signal: streamController.signal,
       log,
-      proxyOptions
+      proxyOptions,
+      providerOverrides,
     });
+
+    const renamedToolNames = takeRenamedToolNames(translatedBody);
+    if (renamedToolNames?.size) {
+      toolNameMap = new Map([...(toolNameMap || []), ...renamedToolNames]);
+    }
 
     return {
       result,
@@ -440,10 +499,10 @@ export async function handleChatCore({ processManager, body, modelInfo, credenti
       const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
       const trackDone = () => trackPendingRequest(model, provider, connectionId, false);
 
-      if (!clientRequestedStreaming && providerRequiresStreaming) {
+      if (!clientRequestedStreaming && (providerRequiresStreaming || providerResponseFormat === FORMATS.OPENAI_RESPONSES)) {
         const res = await handleForcedSSEToJson({
           ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat,
-          customToolNames, trackDone, appendLog,
+          customToolNames, toolNameMap, trackDone, appendLog,
         });
         if (res) {
           res.toolLedger = toolLedger;
@@ -487,6 +546,7 @@ export async function handleChatCore({ processManager, body, modelInfo, credenti
         streamController.handleError(error);
         return createErrorResult(499, "Request aborted");
       }
+      if (error instanceof AntigravityInlineDataError) return createErrorResult(HTTP_STATUS.BAD_REQUEST, error.message);
       if (error instanceof UnsupportedHostedToolError || error?.name === "UnsupportedHostedToolError") {
         const status = error.status || HTTP_STATUS.BAD_REQUEST;
         if (log?.errorLine) {
@@ -526,6 +586,7 @@ export async function handleChatCore({ processManager, body, modelInfo, credenti
       streamController.handleError(error);
       return createErrorResult(499, "Request aborted");
     }
+    if (error instanceof AntigravityInlineDataError) return createErrorResult(HTTP_STATUS.BAD_REQUEST, error.message);
     const errMsg = formatProviderError(error, provider, model, HTTP_STATUS.BAD_GATEWAY);
     if (log?.errorLine) {
       log.errorLine(reqTag, "✗", `ERROR 502 · ${provider}/${model} · ${Date.now() - requestStartTime}ms\n    ${errMsg}${error.stack ? `\n    ${error.stack}` : ""}`);
@@ -604,16 +665,19 @@ export async function handleChatCore({ processManager, body, modelInfo, credenti
       log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}\n    ${errMsg}`);
     }
     reqLogger.logError(new Error(message), finalBody || translatedBody);
-    return createErrorResult(statusCode, errMsg, resetsAtMs);
+    return createErrorResult(statusCode, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers));
   }
 
   const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, toolLedger, requestStartTime, connectionId, apiKey, userId, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log, credentials };
   const appendLog = (extra) => appendRequestLog({ model, provider, connectionId, ...extra }).catch(() => { });
   const trackDone = () => trackPendingRequest(model, provider, connectionId, false);
 
-  // Provider forced streaming but client wants JSON
-  if (!clientRequestedStreaming && providerRequiresStreaming) {
-    const res = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, customToolNames, trackDone, appendLog });
+  // Provider forced streaming but client wants JSON. The Responses wire always
+  // streams upstream (openaiToOpenAIResponsesRequest pins stream:true), so a
+  // non-stream OpenAI/native client behind a Responses upstream must also take
+  // this path — handleForcedSSEToJson returns null when the body is not SSE.
+  if (!clientRequestedStreaming && (providerRequiresStreaming || providerResponseFormat === FORMATS.OPENAI_RESPONSES)) {
+    const res = await handleForcedSSEToJson({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, customToolNames, toolNameMap, trackDone, appendLog });
     if (res) {
       res.toolLedger = toolLedger;
       streamController.handleComplete();

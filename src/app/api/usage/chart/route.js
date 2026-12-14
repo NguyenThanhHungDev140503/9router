@@ -3,7 +3,7 @@ import { getChartData } from "@/lib/usageDb";
 import { getUserContext } from "@/lib/auth/userContext";
 import { getSettings } from "@/lib/localDb";
 
-const VALID_PERIODS = new Set(["today", "24h", "7d", "30d", "60d"]);
+const VALID_PERIODS = new Set(["today", "24h", "7d", "30d", "60d", "all"]);
 
 export const dynamic = "force-dynamic";
 

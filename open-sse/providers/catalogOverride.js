@@ -13,7 +13,11 @@ export const CATALOG_FILE = path.join(DATA_DIR, "model-catalog.json");
 // Trimmed upstream catalog, read by the add-models skill (not by the router).
 export const CATALOG_RAW_FILE = path.join(DATA_DIR, "model-catalog-raw.json");
 
-const EMPTY = { models: {}, providers: {} };
+// Older versions are rebuilt even when the upstream ETag is unchanged; v3 also
+// carries the per-provider list prices read by pricingRepo.
+export const CATALOG_VERSION = 3;
+
+const EMPTY = { models: {}, providers: {}, prices: {} };
 let cache = EMPTY;
 let cachedMtime = -1;
 
@@ -38,25 +42,37 @@ function load() {
   cachedMtime = mtime;
   try {
     const parsed = JSON.parse(fs.readFileSync(CATALOG_FILE, "utf8"));
-    cache = { models: parsed?.models || {}, providers: parsed?.providers || {} };
+    cache = { models: parsed?.models || {}, providers: parsed?.providers || {}, prices: parsed?.prices || {} };
   } catch {
     cache = EMPTY;
   }
   return cache;
 }
 
-// Modality is a property of the model itself — any gateway serving it inherits
-// the same image/video/pdf support, so this is keyed by model id alone.
-export function getCatalogModalities(model) {
-  return load().models[baseId(model)] || null;
+// Modalities are recorded per gateway upstream, and gateways disagree about the
+// same weights — some do not proxy images at all — so the key is provider +
+// model, in the local provider id space, exactly like the limits below. Keying
+// by model id alone made short ids collide across vendors: "auto", "free" and
+// "efficient" are router modes in one catalog and model names in another, and a
+// request to the router mode inherited a stranger's vision.
+export function getCatalogModalities(provider, model) {
+  if (!provider) return null;
+  return load().models[`${provider}:${baseId(model)}`] || null;
 }
 
-// Context and output limits are a property of the gateway, not the model: each
-// one truncates differently, so these stay keyed by provider + model.
+// Context and output limits are a property of the gateway too: each one
+// truncates differently, so these stay keyed by provider + model.
 export function getCatalogLimits(provider, model) {
   const byProvider = provider && load().providers[provider];
   if (!byProvider) return null;
   return byProvider[model] || byProvider[baseId(model)] || null;
+}
+
+// List price published upstream for this provider + model, in the same shape as
+// MODEL_PRICING. Server only (pricingRepo); null when the catalog has none.
+export function getCatalogPricing(provider, model) {
+  if (!provider || !model) return null;
+  return load().prices[`${provider}:${baseId(model)}`] || null;
 }
 
 // Force a re-read on the next lookup (called right after a sync writes the file).
